@@ -431,6 +431,10 @@ class RobotControlUI(QMainWindow):
         self.fsm_current_state_subscriber = self.node.create_subscription(
             String, '/fsm/current_state', self._on_fsm_current_state, fsm_state_qos)
         self.fsm_restart_publisher = self.node.create_publisher(String, '/fsm/restart', 10)
+        # FSM skip (fsm_node's /fsm/skip): leave the running state now and jump
+        # to a later one. Only live while the FSM is running (not Error/Finished).
+        self._fsm_skip_pending = False
+        self.fsm_skip_publisher = self.node.create_publisher(String, '/fsm/skip', 10)
         # Viz tab goals, same topic as RViz's "2D Goal Pose" (bt_navigator follows it).
         self.nav_goal_publisher = self.node.create_publisher(PoseStamped, '/goal_pose', 10)
 
@@ -7167,6 +7171,22 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "The arm is not folded first: check it is clear after an arm-state error.")
         self.btn_fsm_restart.clicked.connect(self._restart_fsm)
         restart_row.addWidget(self.btn_fsm_restart)
+        restart_row.addSpacing(24)
+        # ── Skip: leave the running state now and jump to a later one ──
+        restart_row.addWidget(QLabel("Skip to:"))
+        self.fsm_skip_combo = QComboBox()
+        # Refilled on every state change with the states after the current one;
+        # the first item is the next state.
+        self.fsm_skip_combo.addItems(self.FSM_RESTART_TARGETS)
+        restart_row.addWidget(self.fsm_skip_combo)
+        self.btn_fsm_skip = QPushButton("Skip \u2192")
+        self.btn_fsm_skip.setToolTip(
+            "Leave the running state now and go to the chosen state. The states in\n"
+            "between do not run. Nav2 goals are cancelled first; an arm motion that\n"
+            "was already sent is NOT stopped. Skipping past ObjectID uses the walls\n"
+            "already saved on disk. Not available in Localize, Error or Finished.")
+        self.btn_fsm_skip.clicked.connect(self._skip_fsm_state)
+        restart_row.addWidget(self.btn_fsm_skip)
         restart_row.addStretch()
         fsm_tab_layout.addLayout(restart_row)
 
@@ -7857,15 +7877,30 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         "ArmFolding", "ScanFloor", "ScanCeiling", "HomePosition",
     ]
     FSM_TERMINAL_STATES = ("Error", "Finished")
+    # fsm_node's FSM_STATE_ORDER, for "the states after the current one".
+    FSM_STATE_ORDER = ["Initialization", "CreateMap"] + FSM_RESTART_TARGETS
+    # fsm_node refuses a skip out of these (SKIP_REFUSED_SOURCE_STATES).
+    FSM_NO_SKIP_STATES = FSM_TERMINAL_STATES + ("Localize",)
 
     def _on_fsm_current_state(self, msg):
         state = msg.data
         if state != self._fsm_current_state:
-            # Any change ends a pending restart: it either moved the FSM or the
-            # FSM was (re)started from scratch.
+            # Any change ends a pending restart or skip: it either moved the FSM
+            # or the FSM was (re)started from scratch.
             self._fsm_restart_pending = False
+            self._fsm_skip_pending = False
+            self._fill_fsm_skip_targets(state)
         self._fsm_current_state = state
         self._update_fsm_restart_ui()
+
+    def _fill_fsm_skip_targets(self, state):
+        """Offer the skip targets after ``state``, the next state first."""
+        targets = self.FSM_RESTART_TARGETS
+        if state in self.FSM_STATE_ORDER:
+            here = self.FSM_STATE_ORDER.index(state)
+            targets = [t for t in targets if self.FSM_STATE_ORDER.index(t) > here]
+        self.fsm_skip_combo.clear()
+        self.fsm_skip_combo.addItems(targets)
 
     def _update_fsm_restart_ui(self):
         state = self._fsm_current_state
@@ -7876,6 +7911,9 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             f"font-weight: bold; color: {colour};" if colour else "font-weight: bold;")
         self.btn_fsm_restart.setEnabled(
             running and state in self.FSM_TERMINAL_STATES and not self._fsm_restart_pending)
+        self.btn_fsm_skip.setEnabled(
+            running and bool(state) and state not in self.FSM_NO_SKIP_STATES
+            and self.fsm_skip_combo.count() > 0 and not self._fsm_skip_pending)
         # Every change of state or of the node's lifecycle passes through here.
         self._update_fsm_telemetry_ui()
 
@@ -7975,6 +8013,37 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         self._fsm_restart_pending = True
         self._update_fsm_restart_ui()
         QTimer.singleShot(5000, self._clear_fsm_restart_pending)
+
+    def _skip_fsm_state(self):
+        """Ask the running fsm_node to leave its state and jump to the chosen one."""
+        source, target = self._fsm_current_state, self.fsm_skip_combo.currentText()
+        if (self.fsm_node_process is None or not source or not target
+                or source in self.FSM_NO_SKIP_STATES):
+            self._update_fsm_restart_ui()
+            return
+        reply = QMessageBox.question(
+            self, 'Skip FSM state',
+            f"Leave {source} now and go to {target}?\n\n"
+            "The states in between will not run. Nav2 goals are cancelled, "
+            "but an arm motion already in progress is NOT stopped.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        # The FSM may have moved on while the dialog was open.
+        if reply != QMessageBox.Yes or self._fsm_current_state != source:
+            return
+        self.fsm_skip_publisher.publish(String(data=json.dumps({"state": target})))
+        self._fsm_append_log(
+            f"<b style='color: #e3b341;'>\u21e5 Skip {source} \u2192 {target} requested</b>",
+            f"\u21e5 Skip {source} \u2192 {target} requested",
+        )
+        # Held until /fsm/current_state changes, as for a restart. A refused
+        # skip leaves the state as it was (reason in the FSM output).
+        self._fsm_skip_pending = True
+        self._update_fsm_restart_ui()
+        QTimer.singleShot(5000, self._clear_fsm_skip_pending)
+
+    def _clear_fsm_skip_pending(self):
+        self._fsm_skip_pending = False
+        self._update_fsm_restart_ui()
 
     def _clear_fsm_restart_pending(self):
         self._fsm_restart_pending = False
