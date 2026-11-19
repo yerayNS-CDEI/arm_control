@@ -17,13 +17,14 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import QEvent, QTimer, QProcess, QProcessEnvironment, Qt, QPointF, QRectF
 from PyQt5.QtGui import (
     QFontMetrics, QIcon, QPixmap, QPalette, QColor, QIntValidator,
-    QBrush, QFont, QPainter, QPainterPath, QPen, QPolygonF,
+    QBrush, QFont, QPainter, QPainterPath, QPen, QPolygonF, QTextCursor, QTextFormat,
 )
 from PyQt5.QtWidgets import QApplication
 from ament_index_python.packages import get_package_share_directory
 from UI_utils.qtermwidget_wrapper import QTermWidget
 from UI_utils import localization_monitor
 from UI_utils.map_view import MapView
+from UI_utils import fsm_problems
 from geometry_msgs.msg import PoseStamped, Twist
 from std_msgs.msg import Bool, Empty, Float32MultiArray, Float64MultiArray, String
 from sensor_msgs.msg import JointState
@@ -167,6 +168,18 @@ def _fsm_arrow_head(path):
     normal = QPointF(-direction.y(), direction.x())
     base = tip - direction * 15.0
     return QPolygonF([tip, base + normal * 7.0, base - normal * 7.0])
+
+
+class _SortableTreeItem(QTreeWidgetItem):
+    """Sorts by the Qt.UserRole value of a column when it has one (times and
+    counts), by the text otherwise."""
+
+    def __lt__(self, other):
+        column = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        mine, theirs = self.data(column, Qt.UserRole), other.data(column, Qt.UserRole)
+        if mine is not None and theirs is not None:
+            return mine < theirs
+        return self.text(column) < other.text(column)
 
 
 class ActivityTabBar(QTabBar):
@@ -469,6 +482,18 @@ class RobotControlUI(QMainWindow):
         # FSM log buffer (html, plain_text, add_newline) for filter rebuilds
         self.fsm_log_entries = []
         self.fsm_log_backup = []
+
+        # Problems panel (FSM tab): the failure cards from /fsm/event retry and
+        # error events, and the errors/warnings ErrorWatcher picks out of the
+        # FSM output. Logic in UI_utils/fsm_problems.py.
+        self.fsm_error_watcher = fsm_problems.ErrorWatcher()
+        self.fsm_failure_cards = []
+        self._fsm_expanded_cards = set()
+        self._fsm_problem_items = {}  # ErrorWatcher entry key -> tree item
+        self._fsm_problems_dirty = False
+        self.fsm_event_subscriber = self.node.create_subscription(
+            String, '/fsm/event', self._on_fsm_event,
+            QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE))
         
         # Store process list for kill functionality
         self.current_process_list = []
@@ -7218,7 +7243,17 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         fsm_split.setStretchFactor(0, 3)
         fsm_split.setStretchFactor(1, 1)
         fsm_split.setChildrenCollapsible(False)
-        fsm_tab_layout.addWidget(fsm_split, 1)
+        # Problems above the output, in a splitter so either can be given the
+        # height.
+        fsm_vsplit = QSplitter(Qt.Vertical)
+        fsm_vsplit.addWidget(self._create_fsm_problems_group())
+        fsm_vsplit.addWidget(fsm_split)
+        fsm_vsplit.setStretchFactor(0, 1)
+        fsm_vsplit.setStretchFactor(1, 3)
+        fsm_vsplit.setChildrenCollapsible(False)
+        fsm_vsplit.setSizes([240, 440])
+        fsm_tab_layout.addWidget(fsm_vsplit, 1)
+        self.fsm_problems_vsplit = fsm_vsplit
         self._update_fsm_restart_ui()
 
         # ── Stdin input row ──
@@ -7237,6 +7272,67 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         fsm_tab_layout.addLayout(stdin_row)
 
         return fsm_tab
+
+    def _create_fsm_problems_group(self):
+        """Why the FSM failed, without reading the whole output: a card for each
+        state failure (/fsm/event) and the errors found in the output."""
+        group = QGroupBox("Problems")
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(6, 4, 6, 6)
+
+        header = QHBoxLayout()
+        self.fsm_problems_summary_label = QLabel()
+        self.fsm_problems_summary_label.setTextFormat(Qt.RichText)
+        header.addWidget(self.fsm_problems_summary_label, 1)
+        self.fsm_show_warnings_check = QCheckBox("Show warnings")
+        self.fsm_show_warnings_check.setToolTip(
+            "List [WARN] lines too. Off by default: a normal run prints many.")
+        self.fsm_show_warnings_check.toggled.connect(self._fsm_refresh_problems)
+        header.addWidget(self.fsm_show_warnings_check)
+        btn_save = QPushButton("Save report…")
+        btn_save.setToolTip(
+            "Write the failures and the error/warning list to a text file, with\n"
+            "the whole FSM output next to it (<name>_full_log.txt).")
+        btn_save.clicked.connect(self._fsm_save_problem_report)
+        header.addWidget(btn_save)
+        btn_clear = QPushButton("Clear")
+        btn_clear.setMaximumWidth(80)
+        btn_clear.setToolTip("Forget the failures and errors listed here (Start FSM does this too).")
+        btn_clear.clicked.connect(self._fsm_clear_problems)
+        header.addWidget(btn_clear)
+        layout.addLayout(header)
+
+        split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        self.fsm_failures_view = QTextBrowser()
+        self.fsm_failures_view.setOpenLinks(False)
+        self.fsm_failures_view.anchorClicked.connect(self._on_fsm_failure_link)
+        self.fsm_failures_view.setStyleSheet(
+            "background-color: #22272e; color: #adbac7; border: 1px solid #444c56; "
+            "font-family: 'Courier New', monospace;")
+        self.fsm_failures_view.setVisible(False)
+        split.addWidget(self.fsm_failures_view)
+
+        self.fsm_problems_tree = QTreeWidget()
+        self.fsm_problems_tree.setHeaderLabels(["Last seen", "×", "State", "Source", "Message"])
+        self.fsm_problems_tree.setRootIsDecorated(False)
+        self.fsm_problems_tree.setUniformRowHeights(True)
+        self.fsm_problems_tree.setAlternatingRowColors(True)
+        self.fsm_problems_tree.setSortingEnabled(True)
+        self.fsm_problems_tree.sortByColumn(0, Qt.DescendingOrder)
+        self.fsm_problems_tree.setToolTip("Double-click a line to show it in the FSM output.")
+        self.fsm_problems_tree.header().setStretchLastSection(True)
+        metrics = QFontMetrics(self.fsm_problems_tree.font())
+        for column, sample in ((0, "Last seen__"), (1, "9999_"), (2, "WallTargetSelection"),
+                               (3, "PC2 · controller_server")):
+            self.fsm_problems_tree.setColumnWidth(column, metrics.horizontalAdvance(sample) + 16)
+        self.fsm_problems_tree.itemActivated.connect(self._on_fsm_problem_activated)
+        split.addWidget(self.fsm_problems_tree)
+        layout.addWidget(split, 1)
+        self.fsm_problems_split = split
+
+        self._fsm_refresh_problems()
+        return group
 
     def _create_fsm_telemetry_pane(self):
         """Status fields from the /fsm/* telemetry topics."""
@@ -8141,6 +8237,9 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
                 "Sensors tab; start and calibrate it there before the first sweep.",
             )
 
+        # A new run starts with an empty Problems panel.
+        self._fsm_clear_problems()
+
         # Stop FSM must then wait for the FSM's teardown on PC2 (see _stop_fsm).
         self._fsm_split = self.fsm_pc2_check.isChecked()
         self.btn_fsm_start.setText("Stop FSM")
@@ -8585,16 +8684,25 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
 
     def _fsm_append_log(self, html_content, plain_text, add_newline=True):
         """Store entry in the log buffer and display it if it passes the current filter."""
-        self.fsm_log_entries.append((html_content, plain_text, add_newline))
+        entry = (html_content, plain_text, add_newline)
+        self.fsm_log_entries.append(entry)
         term = self.fsm_filter_input.text().strip().lower()
         if not term or term in plain_text.lower():
             self._append_to_text_widget(self.fsm_status_text, html_content, add_newline)
+        # The tuple itself is the reference the Problems panel jumps back to.
+        try:
+            if self.fsm_error_watcher.feed(
+                    plain_text, state=self._fsm_current_state or "", ref=entry) is not None:
+                self._fsm_schedule_problems_refresh()
+        except Exception as exc:  # never let the watcher break the log
+            print(f"[UI] FSM error watcher: {exc}", file=sys.stderr)
 
     def _fsm_apply_filter(self):
         """Rebuild the status pane showing only lines that match the filter text."""
         term = self.fsm_filter_input.text().strip().lower()
         scrollbar = self.fsm_status_text.verticalScrollBar()
         was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 10
+        self.fsm_status_text.setExtraSelections([])
         self.fsm_status_text.clear()
         for h, plain, nl in self.fsm_log_entries:
             if not term or term in plain.lower():
@@ -8605,6 +8713,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
     def clear_fsm_status(self):
         self.fsm_log_backup = list(self.fsm_log_entries)
         self.fsm_log_entries.clear()
+        self.fsm_status_text.setExtraSelections([])
         self.fsm_status_text.clear()
         self.btn_restore_fsm_status.setVisible(True)
 
@@ -8614,6 +8723,205 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             self.fsm_log_backup = []
             self._fsm_apply_filter()
             self.btn_restore_fsm_status.setVisible(False)
+
+    # ── Problems panel ───────────────────────────────────────────────────
+
+    def _on_fsm_event(self, msg):
+        """/fsm/event: a retry or error event becomes a failure card."""
+        # Like the status fields: only for the fsm_node this UI started.
+        if self.fsm_node_process is None:
+            return
+        try:
+            card = fsm_problems.parse_failure_event(json.loads(msg.data))
+        except ValueError:
+            return
+        if card is None:
+            return
+        self.fsm_failure_cards.append(card)
+        # The newest card opens with its details; older ones keep their state.
+        self._fsm_expanded_cards.add(len(self.fsm_failure_cards) - 1)
+        if len(self.fsm_failure_cards) == 1:
+            # First card: grow the panel to ~45% of the tab (never shrink what
+            # the user set), then give the card most of it over the error list.
+            outer = self.fsm_problems_vsplit.sizes()
+            total = sum(outer)
+            if total > 0 and outer[0] < total * 0.45:
+                top = int(total * 0.45)
+                self.fsm_problems_vsplit.setSizes([top, total - top])
+            inner = max(sum(self.fsm_problems_split.sizes()), 200)
+            self.fsm_problems_split.setSizes([inner * 3 // 5, inner - inner * 3 // 5])
+        # Newest on top, and shown: it says which state failed and why.
+        self._fsm_render_failure_cards(keep_scroll=False)
+        self._fsm_refresh_problems()
+
+    def _fsm_render_failure_cards(self, keep_scroll=True):
+        view = self.fsm_failures_view
+        cards = self.fsm_failure_cards
+        view.setVisible(bool(cards))
+        if not cards:
+            view.clear()
+            return
+        scroll = view.verticalScrollBar().value()
+        # Newest first, so the failure that stopped the run is on top.
+        view.setHtml("".join(
+            fsm_problems.card_html(card, i, i in self._fsm_expanded_cards)
+            for i, card in reversed(list(enumerate(cards)))))
+        view.verticalScrollBar().setValue(scroll if keep_scroll else 0)
+
+    def _on_fsm_failure_link(self, url):
+        kind, _, value = url.toString().partition(':')
+        if kind == 'toggle' and value.isdigit():
+            index = int(value)
+            if index in self._fsm_expanded_cards:
+                self._fsm_expanded_cards.discard(index)
+            else:
+                self._fsm_expanded_cards.add(index)
+            self._fsm_render_failure_cards()
+
+    def _fsm_schedule_problems_refresh(self):
+        """Coalesce bursts of errors (a spamming node) into one repaint."""
+        if not self._fsm_problems_dirty:
+            self._fsm_problems_dirty = True
+            QTimer.singleShot(300, self._fsm_refresh_problems)
+
+    def _fsm_refresh_problems(self, *_):
+        self._fsm_problems_dirty = False
+        show_warnings = self.fsm_show_warnings_check.isChecked()
+        tree = self.fsm_problems_tree
+        entries = self.fsm_error_watcher.entries
+
+        # Entries the watcher dropped (full, or cleared).
+        for key in [k for k in self._fsm_problem_items if k not in entries]:
+            item = self._fsm_problem_items.pop(key)
+            tree.takeTopLevelItem(tree.indexOfTopLevelItem(item))
+
+        tree.setSortingEnabled(False)
+        for key, entry in entries.items():
+            item = self._fsm_problem_items.get(key)
+            if item is None:
+                item = _SortableTreeItem()
+                colour = QColor(fsm_problems.RED if entry.severity == fsm_problems.ERROR
+                                else fsm_problems.AMBER)
+                item.setForeground(4, QBrush(colour))
+                item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+                tree.addTopLevelItem(item)
+                self._fsm_problem_items[key] = item
+            item.setText(0, fsm_problems.clock(entry.last_stamp))
+            item.setData(0, Qt.UserRole, entry.last_stamp)
+            item.setText(1, str(entry.count))
+            item.setData(1, Qt.UserRole, entry.count)
+            item.setText(2, entry.state or "—")
+            item.setText(3, entry.source or "—")
+            item.setText(4, entry.message)
+            level = "Error" if entry.severity == fsm_problems.ERROR else "Warning"
+            seen = (f"seen once at {fsm_problems.clock(entry.first_stamp)}" if entry.count == 1 else
+                    f"seen {entry.count} times, {fsm_problems.clock(entry.first_stamp)}"
+                    f"–{fsm_problems.clock(entry.last_stamp)}")
+            item.setToolTip(4, f"{level}, {seen}, first in state {entry.state or '—'}\n\n"
+                               f"{entry.message}\n\nDouble-click to show it in the FSM output.")
+            item.setHidden(entry.severity == fsm_problems.WARN and not show_warnings)
+        tree.setSortingEnabled(True)
+
+        counts = self.fsm_error_watcher.counts()
+        failures = len(self.fsm_failure_cards)
+        parts = []
+        if failures:
+            parts.append(f"<b style='color:{fsm_problems.RED};'>"
+                         f"{failures} state failure{'s' if failures != 1 else ''}</b>")
+        n_err, n_warn = counts[fsm_problems.ERROR], counts[fsm_problems.WARN]
+        parts.append(f"<span style='color:{fsm_problems.RED if n_err else ''};'>"
+                     f"{n_err} error{'s' if n_err != 1 else ''}</span>")
+        parts.append(f"{n_warn} warning{'s' if n_warn != 1 else ''}"
+                     + ("" if show_warnings or not n_warn else " (hidden)"))
+        if not failures and not n_err:
+            parts.insert(0, "No failures or errors so far.")
+        self.fsm_problems_summary_label.setText(" · ".join(parts))
+
+    def _on_fsm_problem_activated(self, item, _column=0):
+        key = next((k for k, v in self._fsm_problem_items.items() if v is item), None)
+        entry = self.fsm_error_watcher.entries.get(key)
+        if entry is not None:
+            self._fsm_show_in_log(entry.ref, entry.message)
+
+    def _fsm_show_in_log(self, ref, message=""):
+        """Scroll the FSM output to the log entry ``ref`` and highlight it."""
+        index = next((i for i, e in enumerate(self.fsm_log_entries) if e is ref), None)
+        if index is None:
+            QMessageBox.information(
+                self, "FSM output",
+                "That line is no longer in the FSM output (it was cleared).\n"
+                "Use Restore above the output to bring it back.")
+            return
+        if self.fsm_filter_input.text():
+            self.fsm_filter_input.clear()  # rebuilds the output unfiltered
+        text_edit = self.fsm_status_text
+        document = text_edit.document()
+        # One block per entry that ends a line; check the text in case an
+        # entry spanned several lines, and look nearby if so.
+        guess = sum(1 for e in self.fsm_log_entries[:index] if e[2])
+        needle = fsm_problems.strip_ansi(ref[1]).strip()[:60]
+        block = document.findBlockByNumber(min(guess, document.blockCount() - 1))
+        if needle and needle not in block.text():
+            for offset in range(1, 200):
+                candidates = (document.findBlockByNumber(guess + offset),
+                              document.findBlockByNumber(guess - offset))
+                found = next((b for b in candidates if b.isValid() and needle in b.text()), None)
+                if found is not None:
+                    block = found
+                    break
+        cursor = QTextCursor(block)
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        selection.format.setBackground(QColor(227, 179, 65, 90))
+        selection.format.setProperty(QTextFormat.FullWidthSelection, True)
+        text_edit.setExtraSelections([selection])
+        text_edit.setTextCursor(cursor)
+        scrollbar = text_edit.verticalScrollBar()
+        scrollbar.setValue(scrollbar.value() + text_edit.cursorRect(cursor).top()
+                           - text_edit.viewport().height() // 3)
+
+    def _fsm_clear_problems(self):
+        self.fsm_error_watcher.clear()
+        self.fsm_failure_cards = []
+        self._fsm_expanded_cards = set()
+        self.fsm_status_text.setExtraSelections([])
+        self._fsm_render_failure_cards()
+        self._fsm_refresh_problems()
+
+    def _fsm_save_problem_report(self):
+        report_dir = os.path.expanduser('~/fsm_reports')
+        default = os.path.join(
+            report_dir, time.strftime('fsm_problems_%Y%m%d_%H%M%S.txt'))
+        try:
+            os.makedirs(report_dir, exist_ok=True)
+        except OSError:
+            default = os.path.basename(default)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save FSM problem report", default, "Text files (*.txt);;All files (*)")
+        if not path:
+            return
+        report = fsm_problems.report_text(
+            self.fsm_failure_cards,
+            self.fsm_error_watcher.sorted_entries(),
+            current_state=self._fsm_current_state or "",
+            include_warnings=True,
+        )
+        stem, ext = os.path.splitext(path)
+        log_path = f"{stem}_full_log{ext or '.txt'}"
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(report)
+            with open(log_path, 'w', encoding='utf-8') as f:
+                for _, plain, add_newline in self.fsm_log_backup + self.fsm_log_entries:
+                    f.write(fsm_problems.strip_ansi(plain) + ('\n' if add_newline else ''))
+        except OSError as exc:
+            QMessageBox.warning(self, "Save report", f"Could not write the report:\n{exc}")
+            return
+        self._fsm_append_log(
+            f"<span style='color: #57ab5a;'>Problem report saved: {html.escape(path)} "
+            f"(full output: {html.escape(log_path)})</span>",
+            f"Problem report saved: {path} (full output: {log_path})",
+        )
 
 
 if __name__ == '__main__':
