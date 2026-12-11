@@ -144,9 +144,18 @@ class LocalizationMonitor:
                 self._last_odom_xy = None
                 return
             self._odom_lost = False
+            stamp_ns = _stamp_ns(msg.header.stamp)
+            if self._odom_buffer and stamp_ns < self._odom_buffer[-1][0]:
+                # Time went backwards: a new simulation (sim time restarts at 0)
+                # while the UI kept running. The previous run's odometry must go:
+                # _odom_at() bisects the stamps, and an old pose matched to a new
+                # localization_pose gives a wrong map->odom (the robot was drawn
+                # far outside the map, still green, until the buffer refilled).
+                self._odom_buffer.clear()
+                self._last_odom_xy = None
             pose = msg.pose.pose
             self._odom_pose = (pose.position.x, pose.position.y, _yaw(pose.orientation))
-            self._odom_buffer.append((_stamp_ns(msg.header.stamp), self._odom_pose))
+            self._odom_buffer.append((stamp_ns, self._odom_pose))
             xy = self._odom_pose[:2]
             if self._last_odom_xy is not None:
                 step = math.hypot(xy[0] - self._last_odom_xy[0], xy[1] - self._last_odom_xy[1])
