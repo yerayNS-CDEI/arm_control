@@ -25,6 +25,7 @@ from UI_utils.qtermwidget_wrapper import QTermWidget
 from UI_utils import localization_monitor
 from UI_utils.map_view import MapView
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from std_srvs.srv import Trigger
 from std_msgs.msg import Bool, Empty, Float32MultiArray, Float64MultiArray, String
 from sensor_msgs.msg import JointState
 from control_msgs.action import FollowJointTrajectory
@@ -7400,6 +7401,13 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "Click on the map where the robot is, drag for the turret's heading (Esc to abort).\n"
             "Publishes /rtabmap/initialpose like RViz; RTAB-Map then relocalizes around it.")
         toolbar.addWidget(self.map_pose_button)
+        self.map_relocalize_button = QPushButton("Relocalize")
+        self.map_relocalize_button.setToolTip(
+            "Search the whole map for the robot with the lidars (global_relocalizer).\n"
+            "Sets RTAB-Map's pose if the match is clear; keeps it if it already agrees.\n"
+            "Needs localization mode with global_relocalization:=true (the default).")
+        self.map_relocalize_button.clicked.connect(self._relocalize)
+        toolbar.addWidget(self.map_relocalize_button)
         self.map_goal_label = QLabel("")
         toolbar.addWidget(self.map_goal_label)
         toolbar.addStretch()
@@ -7486,6 +7494,51 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         else:
             self._publish_map_goal(x, y, yaw)
 
+    _RELOCALIZE_SERVICE = '/rtabmap/global_relocalizer/relocalize'
+    _RELOCALIZE_TIMEOUT = 30.0  # (s) a whole-map search takes ~3 s on the PC
+
+    def _relocalize(self):
+        """Ask global_relocalizer for one whole-map search, without blocking the
+        Qt thread (the node is spun from a QTimer): poll the future."""
+        if getattr(self, '_relocalize_client', None) is None:
+            self._relocalize_client = self.node.create_client(Trigger, self._RELOCALIZE_SERVICE)
+        if not self._relocalize_client.service_is_ready():
+            self._show_relocalize_result(
+                False, "relocalizer not running (needs localization mode with "
+                       "global_relocalization:=true)")
+            return
+        future = self._relocalize_client.call_async(Trigger.Request())
+        deadline = time.monotonic() + self._RELOCALIZE_TIMEOUT
+        self.map_relocalize_button.setEnabled(False)
+        self.map_relocalize_button.setText("Searching…")
+        timer = QTimer(self)
+
+        def poll():
+            if future.done() or time.monotonic() > deadline:
+                timer.stop()
+                timer.deleteLater()
+                self.map_relocalize_button.setEnabled(True)
+                self.map_relocalize_button.setText("Relocalize")
+                result = future.result() if future.done() else None
+                if result is None:
+                    future.cancel()
+                    self._show_relocalize_result(
+                        False, f"no reply in {self._RELOCALIZE_TIMEOUT:.0f} s")
+                else:
+                    self._show_relocalize_result(result.success, result.message)
+
+        timer.timeout.connect(poll)
+        timer.start(100)
+
+    def _show_relocalize_result(self, success, message):
+        # The decision comes first ("published ...", "already localized ...",
+        # "ambiguous ..."); the scores follow and go to the tooltip.
+        summary = message.removeprefix('on request: ').split(' score ')[0]
+        self.map_goal_label.setText(f"relocalize: {summary}" if success
+                                    else f"relocalize failed: {summary}")
+        self.map_goal_label.setStyleSheet("" if success else "color: #f85149;")
+        self.map_goal_label.setToolTip(message)
+
     def _publish_map_initial_pose(self, x, y, yaw):
         msg = PoseWithCovarianceStamped()
         msg.header.frame_id = 'map'
@@ -7500,6 +7553,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         msg.pose.covariance[35] = 0.06853891909122467
         self.initial_pose_publisher.publish(msg)
         self.map_pose_button.setChecked(False)  # one estimate per click, as in RViz
+        self.map_goal_label.setStyleSheet("")
         self.map_goal_label.setText(
             f"initial pose ({x:.2f}, {y:.2f}) m, {math.degrees(yaw):.0f}°")
 
@@ -7513,6 +7567,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         msg.pose.orientation.w = math.cos(yaw / 2.0)
         self.nav_goal_publisher.publish(msg)
         self.map_goal_button.setChecked(False)  # one goal per click, as in RViz
+        self.map_goal_label.setStyleSheet("")
         self.map_goal_label.setText(
             f"sent ({x:.2f}, {y:.2f}) m, {math.degrees(yaw):.0f}°")
 
