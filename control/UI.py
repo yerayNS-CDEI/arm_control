@@ -24,7 +24,7 @@ from ament_index_python.packages import get_package_share_directory
 from UI_utils.qtermwidget_wrapper import QTermWidget
 from UI_utils import localization_monitor
 from UI_utils.map_view import MapView
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from std_msgs.msg import Bool, Empty, Float32MultiArray, Float64MultiArray, String
 from sensor_msgs.msg import JointState
 from control_msgs.action import FollowJointTrajectory
@@ -437,6 +437,13 @@ class RobotControlUI(QMainWindow):
         self.fsm_skip_publisher = self.node.create_publisher(String, '/fsm/skip', 10)
         # Viz tab goals, same topic as RViz's "2D Goal Pose" (bt_navigator follows it).
         self.nav_goal_publisher = self.node.create_publisher(PoseStamped, '/goal_pose', 10)
+        # Viz tab "2D Pose Estimate": same topic as RViz's tool in navigation.rviz.
+        # The pose is that of the frame RTAB-Map tracks (turret_footprint in omni,
+        # on the turret axis and facing the turret's heading), as the Viz tab
+        # draws the robot.
+        self.initial_pose_publisher = self.node.create_publisher(
+            PoseWithCovarianceStamped, '/rtabmap/initialpose', 10)
+        self._map_pick_target = None    # 'goal' or 'pose' while a Viz pick button is on
 
         # FSM telemetry (same /fsm/* JSON topics as the RViz FsmPanel). Status
         # and graph are latched like the current state; transitions are not.
@@ -7387,6 +7394,12 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "Click on the map for the goal position, drag for its heading (Esc to abort).\n"
             "Publishes /goal_pose like RViz; it preempts any Nav2 goal in progress.")
         toolbar.addWidget(self.map_goal_button)
+        self.map_pose_button = QPushButton("2D Pose Estimate")
+        self.map_pose_button.setCheckable(True)
+        self.map_pose_button.setToolTip(
+            "Click on the map where the robot is, drag for the turret's heading (Esc to abort).\n"
+            "Publishes /rtabmap/initialpose like RViz; RTAB-Map then relocalizes around it.")
+        toolbar.addWidget(self.map_pose_button)
         self.map_goal_label = QLabel("")
         toolbar.addWidget(self.map_goal_label)
         toolbar.addStretch()
@@ -7415,8 +7428,11 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         self.map_footprint_check.toggled.connect(self.map_view.set_footprint_visible)
         self.map_plan_footprints_check.toggled.connect(self.map_view.set_plan_footprints_visible)
         self.map_frames_check.toggled.connect(self.map_view.set_frames_visible)
-        self.map_goal_button.toggled.connect(self.map_view.set_goal_mode)
-        self.map_view.goal_selected.connect(self._publish_map_goal)
+        self.map_goal_button.toggled.connect(
+            lambda checked: self._on_map_pick_toggled('goal', checked))
+        self.map_pose_button.toggled.connect(
+            lambda checked: self._on_map_pick_toggled('pose', checked))
+        self.map_view.goal_selected.connect(self._on_map_pose_picked)
         for text, action in (
             ("-", lambda: self.map_view.zoom(1.0 / 1.15)),
             ("Fit map", self._fit_map_view),
@@ -7449,6 +7465,43 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         # Fitting shows the whole map, so stop re-centring on the robot.
         self.map_follow_check.setChecked(False)
         self.map_view.fit()
+
+    def _on_map_pick_toggled(self, target, checked):
+        # Both buttons share MapView's press-drag-release pose picking; only one
+        # is on at a time and it decides what the picked pose is published as.
+        buttons = {'goal': self.map_goal_button, 'pose': self.map_pose_button}
+        if checked:
+            for name, button in buttons.items():
+                if name != target:
+                    button.setChecked(False)
+            self._map_pick_target = target
+            self.map_view.set_goal_mode(True)
+        elif self._map_pick_target == target:
+            self._map_pick_target = None
+            self.map_view.set_goal_mode(False)
+
+    def _on_map_pose_picked(self, x, y, yaw):
+        if self._map_pick_target == 'pose':
+            self._publish_map_initial_pose(x, y, yaw)
+        else:
+            self._publish_map_goal(x, y, yaw)
+
+    def _publish_map_initial_pose(self, x, y, yaw):
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.pose.pose.position.x = x
+        msg.pose.pose.position.y = y
+        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        # RViz's 2D Pose Estimate defaults: x, y 0.25 m^2, yaw 0.0685 rad^2.
+        msg.pose.covariance[0] = 0.25
+        msg.pose.covariance[7] = 0.25
+        msg.pose.covariance[35] = 0.06853891909122467
+        self.initial_pose_publisher.publish(msg)
+        self.map_pose_button.setChecked(False)  # one estimate per click, as in RViz
+        self.map_goal_label.setText(
+            f"initial pose ({x:.2f}, {y:.2f}) m, {math.degrees(yaw):.0f}°")
 
     def _publish_map_goal(self, x, y, yaw):
         msg = PoseStamped()
