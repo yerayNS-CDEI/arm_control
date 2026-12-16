@@ -7315,7 +7315,8 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
 
         self.fsm_problems_tree = QTreeWidget()
         self.fsm_problems_tree.setHeaderLabels(["Last seen", "×", "State", "Source", "Message"])
-        self.fsm_problems_tree.setRootIsDecorated(False)
+        # Decorated for the "During shutdown" group row.
+        self.fsm_problems_tree.setRootIsDecorated(True)
         self.fsm_problems_tree.setUniformRowHeights(True)
         self.fsm_problems_tree.setAlternatingRowColors(True)
         self.fsm_problems_tree.setSortingEnabled(True)
@@ -8447,6 +8448,10 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
 
     def _stop_fsm(self):
         """Stop both FSM processes and their entire spawned process trees."""
+        # Everything printed from here on is the teardown: the Problems panel
+        # files it under "During shutdown", away from the run's own errors.
+        self.fsm_error_watcher.begin_shutdown()
+        self._fsm_schedule_problems_refresh()
 
         # ── Phase 1: collect all descendant PIDs BEFORE sending any signals.
         # Once a parent is killed its children are reparented to init (PID 1),
@@ -8793,9 +8798,14 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         # Entries the watcher dropped (full, or cleared).
         for key in [k for k in self._fsm_problem_items if k not in entries]:
             item = self._fsm_problem_items.pop(key)
-            tree.takeTopLevelItem(tree.indexOfTopLevelItem(item))
+            parent = item.parent()
+            if parent is not None:
+                parent.removeChild(item)
+            else:
+                tree.takeTopLevelItem(tree.indexOfTopLevelItem(item))
 
         tree.setSortingEnabled(False)
+        shutdown_group = self._fsm_shutdown_group_item(tree)
         for key, entry in entries.items():
             item = self._fsm_problem_items.get(key)
             if item is None:
@@ -8804,7 +8814,10 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
                                 else fsm_problems.AMBER)
                 item.setForeground(4, QBrush(colour))
                 item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-                tree.addTopLevelItem(item)
+                if entry.shutdown:
+                    shutdown_group.addChild(item)
+                else:
+                    tree.addTopLevelItem(item)
                 self._fsm_problem_items[key] = item
             item.setText(0, fsm_problems.clock(entry.last_stamp))
             item.setData(0, Qt.UserRole, entry.last_stamp)
@@ -8820,9 +8833,23 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             item.setToolTip(4, f"{level}, {seen}, first in state {entry.state or '—'}\n\n"
                                f"{entry.message}\n\nDouble-click to show it in the FSM output.")
             item.setHidden(entry.severity == fsm_problems.WARN and not show_warnings)
-        tree.setSortingEnabled(True)
 
         counts = self.fsm_error_watcher.counts()
+        if shutdown_group is not None:
+            n_err = counts["shutdown_" + fsm_problems.ERROR]
+            n_warn = counts["shutdown_" + fsm_problems.WARN]
+            shown = n_err + (n_warn if show_warnings else 0)
+            since = self.fsm_error_watcher.shutdown_since
+            shutdown_group.setText(0, fsm_problems.clock(since))
+            shutdown_group.setData(0, Qt.UserRole, since)
+            shutdown_group.setText(1, str(shown))
+            shutdown_group.setData(1, Qt.UserRole, shown)
+            shutdown_group.setText(4, (
+                f"During shutdown, after Stop FSM: {n_err} error{'s' if n_err != 1 else ''}"
+                + (f", {n_warn} warning{'s' if n_warn != 1 else ''}" if show_warnings else "")
+                + " (mostly the teardown itself; expand to see)"))
+        tree.setSortingEnabled(True)
+
         failures = len(self.fsm_failure_cards)
         parts = []
         if failures:
@@ -8833,9 +8860,37 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
                      f"{n_err} error{'s' if n_err != 1 else ''}</span>")
         parts.append(f"{n_warn} warning{'s' if n_warn != 1 else ''}"
                      + ("" if show_warnings or not n_warn else " (hidden)"))
+        n_down = counts["shutdown_" + fsm_problems.ERROR] + (
+            counts["shutdown_" + fsm_problems.WARN] if show_warnings else 0)
+        if self.fsm_error_watcher.shutdown_since is not None:
+            parts.append(f"<span style='color:{fsm_problems.MUTED};'>"
+                         f"{n_down} during shutdown</span>")
         if not failures and not n_err:
             parts.insert(0, "No failures or errors so far.")
         self.fsm_problems_summary_label.setText(" · ".join(parts))
+
+    def _fsm_shutdown_group_item(self, tree):
+        """The collapsed "During shutdown" row, made once Stop FSM was pressed
+        (None before); dropped again when the panel is cleared."""
+        group = getattr(self, '_fsm_shutdown_group', None)
+        if self.fsm_error_watcher.shutdown_since is None:
+            if group is not None:
+                tree.takeTopLevelItem(tree.indexOfTopLevelItem(group))
+                self._fsm_shutdown_group = None
+            return None
+        if group is None:
+            group = _SortableTreeItem()
+            for column in range(5):
+                group.setForeground(column, QBrush(QColor(fsm_problems.MUTED)))
+            group.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+            group.setText(2, "—")
+            group.setText(3, "—")
+            group.setToolTip(4, "Lines printed after Stop FSM was pressed: the processes\n"
+                                "shutting down. Kept apart so they don't read as run errors.")
+            tree.addTopLevelItem(group)
+            group.setExpanded(False)
+            self._fsm_shutdown_group = group
+        return group
 
     def _on_fsm_problem_activated(self, item, _column=0):
         key = next((k for k, v in self._fsm_problem_items.items() if v is item), None)
@@ -8905,6 +8960,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             self.fsm_error_watcher.sorted_entries(),
             current_state=self._fsm_current_state or "",
             include_warnings=True,
+            shutdown_since=self.fsm_error_watcher.shutdown_since,
         )
         stem, ext = os.path.splitext(path)
         log_path = f"{stem}_full_log{ext or '.txt'}"

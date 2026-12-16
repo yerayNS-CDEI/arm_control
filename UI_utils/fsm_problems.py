@@ -117,6 +117,9 @@ class ProblemEntry:
     count: int = 1
     ref: Any = None  # the FSM log entry of the latest occurrence
     first_ref: Any = None
+    # Seen after Stop FSM: the teardown's own noise (KeyboardInterrupt,
+    # "process has died ... exit code -2", TF gone), kept apart from the run.
+    shutdown: bool = False
 
 
 class ErrorWatcher:
@@ -128,15 +131,24 @@ class ErrorWatcher:
         # stream -> (ref, stamp, state, source, lines seen) of a traceback
         # whose exception line has not arrived yet.
         self._tracebacks: Dict[str, list] = {}
+        # When Stop FSM was pressed; lines from then on are shutdown entries.
+        self.shutdown_since: Optional[float] = None
 
     def clear(self):
         self.entries.clear()
         self._tracebacks.clear()
+        self.shutdown_since = None
+
+    def begin_shutdown(self, stamp: Optional[float] = None):
+        """Stop FSM was pressed: what follows is the teardown, not the run."""
+        if self.shutdown_since is None:
+            self.shutdown_since = time.time() if stamp is None else stamp
 
     def counts(self) -> Dict[str, int]:
-        out = {ERROR: 0, WARN: 0}
+        """Distinct errors/warnings of the run, and of the shutdown (both kinds)."""
+        out = {ERROR: 0, WARN: 0, "shutdown_" + ERROR: 0, "shutdown_" + WARN: 0}
         for entry in self.entries.values():
-            out[entry.severity] += 1
+            out[("shutdown_" if entry.shutdown else "") + entry.severity] += 1
         return out
 
     def sorted_entries(self) -> List[ProblemEntry]:
@@ -180,14 +192,18 @@ class ErrorWatcher:
         return self._add(parsed.severity, parsed.source, parsed.message, state, stamp, ref)
 
     def _add(self, severity, source, message, state, stamp, ref) -> ProblemEntry:
-        key = f"{severity}|{source}|{_NUMBER.sub('#', message)}"
+        # A traceback that began before Stop and ends after it counts as the
+        # run's: its first line decides.
+        shutdown = self.shutdown_since is not None and stamp >= self.shutdown_since
+        key = (f"{'shutdown|' if shutdown else ''}{severity}|{source}|"
+               f"{_NUMBER.sub('#', message)}")
         entry = self.entries.get(key)
         if entry is None:
             if len(self.entries) >= self.max_entries:
                 oldest = min(self.entries.values(), key=lambda e: e.last_stamp)
                 del self.entries[oldest.key]
             entry = ProblemEntry(severity, source, message, state or "", stamp, stamp, key,
-                                 ref=ref, first_ref=ref)
+                                 ref=ref, first_ref=ref, shutdown=shutdown)
             self.entries[key] = entry
         else:
             entry.count += 1
@@ -325,9 +341,18 @@ def card_html(card: FailureCard, index: int, expanded: bool) -> str:
 # Report file
 # ---------------------------------------------------------------------------
 
+def _report_entry_line(e: ProblemEntry) -> str:
+    times = clock(e.first_stamp) if e.count == 1 else \
+        f"{clock(e.first_stamp)}-{clock(e.last_stamp)} x{e.count}"
+    where = " ".join(p for p in (f"[{e.source}]" if e.source else "",
+                                 f"(state {e.state})" if e.state else "") if p)
+    return f"{times}  {where}  {e.message}".replace("   ", "  ")
+
+
 def report_text(cards: List[FailureCard], entries: List[ProblemEntry], *,
                 current_state: str = "", include_warnings: bool = True,
-                now: Optional[float] = None) -> str:
+                now: Optional[float] = None,
+                shutdown_since: Optional[float] = None) -> str:
     now = time.time() if now is None else now
     out = [
         "FSM problem report",
@@ -354,19 +379,30 @@ def report_text(cards: List[FailureCard], entries: List[ProblemEntry], *,
             out.append("  Traceback:")
             out.extend("    " + l for l in card.traceback.rstrip().splitlines())
 
+    run = [e for e in entries if not e.shutdown]
     for severity, title in ((ERROR, "Errors"), (WARN, "Warnings")):
         if severity == WARN and not include_warnings:
             continue
-        chosen = [e for e in entries if e.severity == severity]
+        chosen = [e for e in run if e.severity == severity]
         out.append("")
         out.append(f"== {title} in the FSM output ({len(chosen)} distinct) ==")
         if not chosen:
             out.append("(none)")
         for e in sorted(chosen, key=lambda e: e.first_stamp):
-            times = clock(e.first_stamp) if e.count == 1 else \
-                f"{clock(e.first_stamp)}-{clock(e.last_stamp)} x{e.count}"
-            where = " ".join(p for p in (f"[{e.source}]" if e.source else "",
-                                         f"(state {e.state})" if e.state else "") if p)
-            out.append(f"{times}  {where}  {e.message}".replace("   ", "  "))
+            out.append(_report_entry_line(e))
+
+    teardown = [e for e in entries if e.shutdown
+                and (include_warnings or e.severity == ERROR)]
+    if shutdown_since is not None or teardown:
+        kinds = "errors and warnings" if include_warnings else "errors"
+        out.append("")
+        out.append(f"== During shutdown, after Stop FSM at {clock(shutdown_since)} "
+                   f"({len(teardown)} distinct {kinds}) ==")
+        out.append("Mostly the teardown itself (KeyboardInterrupt, exit code -2, TF gone).")
+        if not teardown:
+            out.append("(none)")
+        for e in sorted(teardown, key=lambda e: e.first_stamp):
+            level = "ERROR" if e.severity == ERROR else "WARN "
+            out.append(f"{level} {_report_entry_line(e)}")
     out.append("")
     return "\n".join(out)

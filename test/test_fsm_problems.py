@@ -65,7 +65,7 @@ def test_same_text_from_two_sources_or_levels_stays_apart():
     w.feed("[ERROR] [1.0] [b]: boom")
     w.feed("[WARN] [1.0] [a]: boom")
     assert len(w.entries) == 3
-    assert w.counts() == {ERROR: 2, WARN: 1}
+    assert w.counts() == {ERROR: 2, WARN: 1, "shutdown_error": 0, "shutdown_warn": 0}
 
 
 def test_traceback_is_one_entry_named_by_its_exception_and_pointing_at_its_start():
@@ -187,3 +187,66 @@ def test_report_lists_failures_errors_and_optionally_warnings():
     assert "x2  [nav2] (state NavigateToTarget)  planner failed" in text
     assert "Warnings" not in text
     assert "slow" in report_text([], w.sorted_entries(), include_warnings=True)
+
+
+# ---------------------------------------------------------------------------
+# After Stop FSM: the teardown's lines stay apart from the run's
+# ---------------------------------------------------------------------------
+
+def test_lines_after_stop_are_shutdown_entries_counted_apart():
+    w = ErrorWatcher()
+    w.feed("[ERROR] [1.0] [rtabmap]: TF of received scan cloud at time 1.0s is not set", stamp=10.0)
+    w.begin_shutdown(stamp=20.0)
+    w.feed("[ERROR] [1.0] [rtabmap]: TF of received scan cloud at time 2.0s is not set", stamp=21.0)
+    w.feed("[ERROR] [mock_server-1]: process has died [pid 1, exit code -2, cmd 'x']", stamp=22.0)
+    w.feed("[WARN] [1.0] [launch]: user interrupted with ctrl-c (SIGINT)", stamp=22.0)
+
+    run = [e for e in w.entries.values() if not e.shutdown]
+    down = [e for e in w.entries.values() if e.shutdown]
+    # The same message before and after Stop is two entries, not one "x2".
+    assert [(e.message, e.count) for e in run] == [
+        ("TF of received scan cloud at time 1.0s is not set", 1)]
+    assert len(down) == 3
+    assert w.counts() == {ERROR: 1, WARN: 0, "shutdown_error": 2, "shutdown_warn": 1}
+
+
+def test_begin_shutdown_keeps_the_first_stop_and_clear_forgets_it():
+    w = ErrorWatcher()
+    w.begin_shutdown(stamp=5.0)
+    w.begin_shutdown(stamp=9.0)
+    assert w.shutdown_since == 5.0
+    w.clear()
+    assert w.shutdown_since is None
+    w.feed("[ERROR] [1.0] [a]: after a new start", stamp=12.0)
+    assert not next(iter(w.entries.values())).shutdown
+
+
+def test_traceback_started_before_stop_belongs_to_the_run():
+    w = ErrorWatcher()
+    w.feed("Traceback (most recent call last):", stamp=10.0)
+    w.begin_shutdown(stamp=11.0)
+    entry = w.feed("ValueError: real crash", stamp=12.0)
+    assert entry.message == "Traceback: ValueError: real crash"
+    assert not entry.shutdown
+
+
+def test_report_puts_shutdown_lines_in_their_own_section():
+    w = ErrorWatcher()
+    w.feed("[ERROR] [1.0] [nav2]: planner failed", stamp=10.0)
+    w.begin_shutdown(stamp=20.0)
+    w.feed("[ERROR] [mock_server-1]: process has died [pid 1, exit code -2, cmd 'x']", stamp=21.0)
+    w.feed("[WARN] [1.0] [launch]: user interrupted with ctrl-c (SIGINT)", stamp=21.0)
+    text = report_text([], w.sorted_entries(), include_warnings=False, shutdown_since=20.0)
+    run_part, down_part = text.split("== During shutdown")
+    assert "planner failed" in run_part and "process has died" not in run_part
+    assert "Errors in the FSM output (1 distinct)" in run_part
+    assert "(1 distinct errors)" in down_part
+    assert "ERROR " in down_part and "process has died" in down_part
+    assert "user interrupted" not in down_part  # warnings excluded
+    assert "user interrupted" in report_text([], w.sorted_entries(), shutdown_since=20.0)
+
+
+def test_report_without_a_stop_has_no_shutdown_section():
+    w = ErrorWatcher()
+    w.feed("[ERROR] [1.0] [nav2]: planner failed", stamp=10.0)
+    assert "During shutdown" not in report_text([], w.sorted_entries())
