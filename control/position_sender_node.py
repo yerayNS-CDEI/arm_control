@@ -176,6 +176,13 @@ class PositionSenderNode(Node):
                 'joints': (-1.273, -1.840, 2.028, 0.522, 1.251, -0.351),
                 'pose': (-0.470, 0.5028, 0.3145, -0.3495, 0.8295, 0.4148, -0.1320)
             },
+            # Arm pose held during the FSM's ObjectID coverage route (set on
+            # entry, folded_fsm again when the route ends). Recorded on the
+            # robot 2026-11-10 from /joint_states and /end_effector_pose.
+            'object_id_fsm': {
+                'joints': (-1.604, -2.077, 2.510, -3.168, -1.256, -4.691),
+                'pose': (-0.2811, 0.6416, 0.4300, -0.6304, 0.5389, 0.4742, 0.2954)
+            },
             # 'folded_fsm': {
             #     'joints': (),
             #     'pose': (-0.36937, 0.38604, 0.00443, 0.6934, 0.6887, 0.1682, -0.1285)  # Raised Z from 0.401 to 0.550
