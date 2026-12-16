@@ -31,6 +31,12 @@ carries every joint transform, all deserialized in Python, so it is only
 subscribed while the frames are shown. The robot, costmap and footprint
 stay placed with LocalizationMonitor's map->odom, which /tf's can lead or
 trail by up to one localization update.
+
+The other robot (Pokeye) is drawn from its /pokeye/robot_state, the state it
+reports from its own localization and that Oliwall's costmap marks (PeerLayer):
+its current footprint at its pose in the shared map, and the next metres of
+its Nav2 plan. Real robots and multi_robot_sim alike; nothing while Oliwall
+works alone.
 """
 
 import math
@@ -49,7 +55,7 @@ from PyQt5.QtWidgets import (
     QGraphicsSimpleTextItem, QGraphicsView,
 )
 from rclpy.exceptions import InvalidHandle
-from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PolygonStamped
 from nav_msgs.msg import OccupancyGrid, Path
@@ -65,6 +71,13 @@ try:
 except ImportError:
     WallArray = None
 
+try:
+    # The two robots' shared messages (multi_robot_coordination's PeerLayer
+    # uses the same); without them Pokeye is just not drawn.
+    from oliwall_pokeye_interfaces.msg import RobotState
+except ImportError:
+    RobotState = None
+
 MAP_TOPIC = '/map'
 PLAN_TOPIC = '/plan'
 NAV_STATUS_TOPIC = '/navigate_to_pose/_action/status'
@@ -73,6 +86,9 @@ LOCAL_COSTMAP_TOPIC = '/local_costmap/costmap'
 FOOTPRINT_TOPIC = '/local_costmap/published_footprint'
 FOOTPRINT_TIMEOUT = 2.0     # (s) hide the footprint when Nav2 stops publishing it
 PLAN_FOOTPRINTS_TOPIC = '/plan_footprints'   # navi_wall plan_footprint_visualizer
+PEER_STATE_TOPIC = '/pokeye/robot_state'     # relayed from Pokeye's domain
+PEER_TIMEOUT = 3.0          # (s) hide Pokeye when its state stops (it reports at 10 Hz)
+PEER_COLOR = '#e8830c'      # Pokeye's orange, as in multi_robot_sim's one RViz
 TF_TOPIC = '/tf'
 TF_TIMEOUT = 2.0            # (s) hide odom when /tf stops carrying map->odom
 
@@ -152,6 +168,7 @@ class MapOverlays:
         self.plan_footprints = {}   # (ns, id) -> (frame_id, [(x, y)], (r, g, b, a))
         self.plan_footprints_version = 0
         self.map_to_odom = None     # ((x, y, yaw), monotonic receive time) from /tf
+        self.peer = None            # (frame_id, [(x, y)] footprint, [(x, y)] plan, monotonic time)
         self._map_enabled = True
         self._map_subscription = None
         self._costmap_enabled = True
@@ -221,6 +238,9 @@ class MapOverlays:
             if WallArray is not None:
                 self._subscriptions.append(self._node.create_subscription(
                     WallArray, WALLS_TOPIC, self._on_walls, _LATCHED))
+            if RobotState is not None:
+                self._subscriptions.append(self._node.create_subscription(
+                    RobotState, PEER_STATE_TOPIC, self._on_peer, qos_profile_sensor_data))
         elif not self._active and self._subscriptions:
             for subscription in self._subscriptions:
                 self._node.destroy_subscription(subscription)
@@ -268,6 +288,16 @@ class MapOverlays:
         points = [(p.x, p.y) for p in msg.polygon.points]
         with self._lock:
             self.footprint = (msg.header.frame_id.lstrip('/'), points, time.monotonic())
+
+    def _on_peer(self, msg):
+        # Footprint in Pokeye's base frame -> its pose in header.frame_id (the map).
+        p = msg.pose.position
+        yaw = _yaw(msg.pose.orientation)
+        c, s = math.cos(yaw), math.sin(yaw)
+        footprint = [(p.x + c * q.x - s * q.y, p.y + s * q.x + c * q.y) for q in msg.footprint.points]
+        plan = [(q.pose.position.x, q.pose.position.y) for q in msg.plan_ahead.poses]
+        with self._lock:
+            self.peer = (msg.header.frame_id.lstrip('/') or 'map', footprint, plan, time.monotonic())
 
     def _on_plan(self, msg):
         path = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
@@ -330,6 +360,7 @@ class MapOverlays:
                 'plan_footprints': list(self.plan_footprints.values()) if self.nav_active else [],
                 'plan_footprints_version': (self.plan_footprints_version, self.nav_active),
                 'map_to_odom': self.map_to_odom,
+                'peer': self.peer,
             }
 
 
@@ -397,6 +428,22 @@ class MapView(QGraphicsView):
         self._plan_footprints_item = self._scene.addPath(QPainterPath(), QPen(Qt.NoPen))
         self._plan_footprints_item.setZValue(1.5)
         self._plan_footprints_item.hide()
+
+        # The other robot: footprint, plan ahead and name.
+        self.show_peer = True
+        peer_color = QColor(PEER_COLOR)
+        self._peer_item = self._scene.addPolygon(
+            QPolygonF(), self._pen(PEER_COLOR, 2),
+            QBrush(QColor(peer_color.red(), peer_color.green(), peer_color.blue(), 60)))
+        self._peer_item.setZValue(2.5)
+        self._peer_plan_item = self._scene.addPath(QPainterPath(), self._pen(PEER_COLOR, 2))
+        self._peer_plan_item.setZValue(2)
+        self._peer_label = self._scene.addSimpleText('Pokeye', QFont('Sans Serif', 9, QFont.Bold))
+        self._peer_label.setBrush(QBrush(peer_color))
+        self._peer_label.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self._peer_label.setZValue(3)
+        for item in (self._peer_item, self._peer_plan_item, self._peer_label):
+            item.hide()
 
         self.show_frames = True
         self._map_frame_item = self._frame_axes('map')
@@ -666,6 +713,47 @@ class MapView(QGraphicsView):
         if not visible:
             self._footprint_item.hide()
 
+    # ── the other robot ──
+
+    def set_peer_visible(self, visible):
+        self.show_peer = visible
+        if not visible:
+            for item in (self._peer_item, self._peer_plan_item, self._peer_label):
+                item.hide()
+
+    def _update_peer(self, peer):
+        items = (self._peer_item, self._peer_plan_item, self._peer_label)
+        if not self.show_peer or peer is None or time.monotonic() - peer[3] > PEER_TIMEOUT:
+            for item in items:
+                item.hide()
+            return
+        frame, footprint, plan, _ = peer
+        tx, ty, th = (0.0, 0.0, 0.0) if frame == 'map' else self._monitor.map_to_odom()
+        c, s = math.cos(th), math.sin(th)
+
+        def to_scene(x, y):
+            return _scene(tx + c * x - s * y, ty + s * x + c * y)
+
+        if len(footprint) >= 3:
+            polygon = QPolygonF([to_scene(x, y) for x, y in footprint])
+            self._peer_item.setPolygon(polygon)
+            self._peer_item.show()
+            centre = polygon.boundingRect().center()
+            self._peer_label.setPos(centre)
+            self._peer_label.show()
+        else:
+            self._peer_item.hide()
+            self._peer_label.hide()
+        path = QPainterPath()
+        for i, (x, y) in enumerate(plan):
+            point = to_scene(x, y)
+            if i == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+        self._peer_plan_item.setPath(path)
+        self._peer_plan_item.setVisible(len(plan) > 1)
+
     # ── footprint along the plan ──
 
     def set_plan_footprints_visible(self, visible):
@@ -706,6 +794,7 @@ class MapView(QGraphicsView):
             self._goal_item.hide()
         self._update_footprint(data['footprint'])
         self._update_plan_footprints(data['plan_footprints'], data['plan_footprints_version'])
+        self._update_peer(data['peer'])
         self._update_frames(data['map_to_odom'])
         self._update_robot(state)
 

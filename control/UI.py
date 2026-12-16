@@ -25,7 +25,15 @@ from UI_utils.qtermwidget_wrapper import QTermWidget
 from UI_utils import localization_monitor
 from UI_utils.map_view import MapView
 from UI_utils import fsm_problems
-from geometry_msgs.msg import PoseStamped, Twist
+from UI_utils.multi_robot_sim_tab import MultiRobotSimTab, POKEYE_SETUP
+try:
+    # Process lookups limited to one robot (navi-wall, shared with the FSM):
+    # two simulated robots can share this computer (Multi-Robot Sim tab).
+    from navi_wall_launcher import procs as launcher_procs
+except ImportError:
+    launcher_procs = None
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from std_srvs.srv import Trigger
 from std_msgs.msg import Bool, Empty, Float32MultiArray, Float64MultiArray, String
 from sensor_msgs.msg import JointState
 from control_msgs.action import FollowJointTrajectory
@@ -444,8 +452,19 @@ class RobotControlUI(QMainWindow):
         self.fsm_current_state_subscriber = self.node.create_subscription(
             String, '/fsm/current_state', self._on_fsm_current_state, fsm_state_qos)
         self.fsm_restart_publisher = self.node.create_publisher(String, '/fsm/restart', 10)
+        # FSM skip (fsm_node's /fsm/skip): leave the running state now and jump
+        # to a later one. Only live while the FSM is running (not Error/Finished).
+        self._fsm_skip_pending = False
+        self.fsm_skip_publisher = self.node.create_publisher(String, '/fsm/skip', 10)
         # Viz tab goals, same topic as RViz's "2D Goal Pose" (bt_navigator follows it).
         self.nav_goal_publisher = self.node.create_publisher(PoseStamped, '/goal_pose', 10)
+        # Viz tab "2D Pose Estimate": same topic as RViz's tool in navigation.rviz.
+        # The pose is that of the frame RTAB-Map tracks (turret_footprint in omni,
+        # on the turret axis and facing the turret's heading), as the Viz tab
+        # draws the robot.
+        self.initial_pose_publisher = self.node.create_publisher(
+            PoseWithCovarianceStamped, '/rtabmap/initialpose', 10)
+        self._map_pick_target = None    # 'goal' or 'pose' while a Viz pick button is on
 
         # FSM telemetry (same /fsm/* JSON topics as the RViz FsmPanel). Status
         # and graph are latched like the current state; transitions are not.
@@ -1605,6 +1624,11 @@ class RobotControlUI(QMainWindow):
         tabs.addTab(self._create_map_tab(fsm_graph_group), "Viz")
         self._demo_tab_page = self._create_demo_tab()
         tabs.addTab(self._demo_tab_page, "Demo")
+        # Simulation computers only: needs Pokeye's workspace next to this one.
+        self.multi_robot_tab = None
+        if os.path.isfile(POKEYE_SETUP):
+            self.multi_robot_tab = MultiRobotSimTab(self)
+            tabs.addTab(self.multi_robot_tab, "Multi-Robot Sim")
 
         # Connect tab change signal to check joint states when Joint Control tab is activated
         tabs.currentChanged.connect(lambda index: self._on_tab_changed(index, tabs))
@@ -6601,6 +6625,8 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
                     pass
         self.fsm_launch_process = None
         self.fsm_node_process = None
+        if self.multi_robot_tab is not None:
+            self.multi_robot_tab.detach()
 
         # Close robot socket if connected
         if self.robot_socket:
@@ -6710,9 +6736,24 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         except:
             pass
 
+    def _this_robot_pids(self, pattern):
+        """``pgrep -f pattern``, limited to this UI's robot: the same ROS domain and
+        Gazebo partition as the UI, not the multi-robot link's processes. Pokeye's
+        simulation (Multi-Robot Sim tab) runs in another domain and partition."""
+        try:
+            r = subprocess.run(['pgrep', '-f', pattern], capture_output=True, text=True, timeout=2)
+            pids = [int(x) for x in r.stdout.split()]
+        except Exception:
+            return []
+        if launcher_procs is None:
+            return pids
+        scope = launcher_procs.robot_identity(os.environ)
+        return [pid for pid in pids
+                if pid != os.getpid() and launcher_procs.in_robot_scope(pid, scope)]
+
     def _kill_gazebo_processes(self):
-        """Kill newer Gazebo (Ignition/gz) processes."""
-        # List of Gazebo/Ignition process patterns to kill
+        """SIGKILL this robot's Gazebo (Ignition/gz) processes. Only Gazebo started
+        from this UI's environment: Pokeye's Gazebo (another partition) is left alone."""
         gz_patterns = [
             'gz sim',
             'ign gazebo',
@@ -6720,12 +6761,12 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             'gzserver',
             'gz-sim',
         ]
-        
         for pattern in gz_patterns:
-            try:
-                subprocess.run(['pkill', '-9', '-f', pattern], timeout=2, stderr=subprocess.DEVNULL)
-            except:
-                pass
+            for pid in self._this_robot_pids(pattern):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
     
     def populate_process_combo(self, ps_output):
         """Parse ps output and populate the process combobox"""
@@ -7192,6 +7233,22 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "The arm is not folded first: check it is clear after an arm-state error.")
         self.btn_fsm_restart.clicked.connect(self._restart_fsm)
         restart_row.addWidget(self.btn_fsm_restart)
+        restart_row.addSpacing(24)
+        # ── Skip: leave the running state now and jump to a later one ──
+        restart_row.addWidget(QLabel("Skip to:"))
+        self.fsm_skip_combo = QComboBox()
+        # Refilled on every state change with the states after the current one;
+        # the first item is the next state.
+        self.fsm_skip_combo.addItems(self.FSM_RESTART_TARGETS)
+        restart_row.addWidget(self.fsm_skip_combo)
+        self.btn_fsm_skip = QPushButton("Skip \u2192")
+        self.btn_fsm_skip.setToolTip(
+            "Leave the running state now and go to the chosen state. The states in\n"
+            "between do not run. Nav2 goals are cancelled first; an arm motion that\n"
+            "was already sent is NOT stopped. Skipping past ObjectID uses the walls\n"
+            "already saved on disk. Not available in Localize, Error or Finished.")
+        self.btn_fsm_skip.clicked.connect(self._skip_fsm_state)
+        restart_row.addWidget(self.btn_fsm_skip)
         restart_row.addStretch()
         fsm_tab_layout.addLayout(restart_row)
 
@@ -7442,6 +7499,14 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "Nav2's /local_costmap/published_footprint (arm-aware when the\n"
             "dynamic footprint publisher runs).")
         options.addWidget(self.map_footprint_check)
+        self.map_peer_check = QCheckBox("Pokeye")
+        self.map_peer_check.setChecked(True)
+        self.map_peer_check.setToolTip(
+            "Pokeye from its /pokeye/robot_state (its own localization, relayed into\n"
+            "this domain): current footprint, the next metres of its Nav2 plan and\n"
+            "its name, in orange. Real robots and the multi-robot simulation alike;\n"
+            "nothing while Oliwall works alone.")
+        options.addWidget(self.map_peer_check)
         self.map_plan_footprints_check = QCheckBox("Plan footprints")
         self.map_plan_footprints_check.setChecked(False)
         self.map_plan_footprints_check.setToolTip(
@@ -7464,6 +7529,19 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "Click on the map for the goal position, drag for its heading (Esc to abort).\n"
             "Publishes /goal_pose like RViz; it preempts any Nav2 goal in progress.")
         toolbar.addWidget(self.map_goal_button)
+        self.map_pose_button = QPushButton("2D Pose Estimate")
+        self.map_pose_button.setCheckable(True)
+        self.map_pose_button.setToolTip(
+            "Click on the map where the robot is, drag for the turret's heading (Esc to abort).\n"
+            "Publishes /rtabmap/initialpose like RViz; RTAB-Map then relocalizes around it.")
+        toolbar.addWidget(self.map_pose_button)
+        self.map_relocalize_button = QPushButton("Relocalize")
+        self.map_relocalize_button.setToolTip(
+            "Search the whole map for the robot with the lidars (global_relocalizer).\n"
+            "Sets RTAB-Map's pose if the match is clear; keeps it if it already agrees.\n"
+            "Needs localization mode with global_relocalization:=true (the default).")
+        self.map_relocalize_button.clicked.connect(self._relocalize)
+        toolbar.addWidget(self.map_relocalize_button)
         self.map_goal_label = QLabel("")
         toolbar.addWidget(self.map_goal_label)
         toolbar.addStretch()
@@ -7490,10 +7568,14 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         self.map_walls_check.toggled.connect(self.map_view.set_walls_visible)
         self.map_costmap_check.toggled.connect(self.map_view.set_costmap_visible)
         self.map_footprint_check.toggled.connect(self.map_view.set_footprint_visible)
+        self.map_peer_check.toggled.connect(self.map_view.set_peer_visible)
         self.map_plan_footprints_check.toggled.connect(self.map_view.set_plan_footprints_visible)
         self.map_frames_check.toggled.connect(self.map_view.set_frames_visible)
-        self.map_goal_button.toggled.connect(self.map_view.set_goal_mode)
-        self.map_view.goal_selected.connect(self._publish_map_goal)
+        self.map_goal_button.toggled.connect(
+            lambda checked: self._on_map_pick_toggled('goal', checked))
+        self.map_pose_button.toggled.connect(
+            lambda checked: self._on_map_pick_toggled('pose', checked))
+        self.map_view.goal_selected.connect(self._on_map_pose_picked)
         for text, action in (
             ("-", lambda: self.map_view.zoom(1.0 / 1.15)),
             ("Fit map", self._fit_map_view),
@@ -7527,6 +7609,89 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         self.map_follow_check.setChecked(False)
         self.map_view.fit()
 
+    def _on_map_pick_toggled(self, target, checked):
+        # Both buttons share MapView's press-drag-release pose picking; only one
+        # is on at a time and it decides what the picked pose is published as.
+        buttons = {'goal': self.map_goal_button, 'pose': self.map_pose_button}
+        if checked:
+            for name, button in buttons.items():
+                if name != target:
+                    button.setChecked(False)
+            self._map_pick_target = target
+            self.map_view.set_goal_mode(True)
+        elif self._map_pick_target == target:
+            self._map_pick_target = None
+            self.map_view.set_goal_mode(False)
+
+    def _on_map_pose_picked(self, x, y, yaw):
+        if self._map_pick_target == 'pose':
+            self._publish_map_initial_pose(x, y, yaw)
+        else:
+            self._publish_map_goal(x, y, yaw)
+
+    _RELOCALIZE_SERVICE = '/rtabmap/global_relocalizer/relocalize'
+    _RELOCALIZE_TIMEOUT = 30.0  # (s) a whole-map search takes ~3 s on the PC
+
+    def _relocalize(self):
+        """Ask global_relocalizer for one whole-map search, without blocking the
+        Qt thread (the node is spun from a QTimer): poll the future."""
+        if getattr(self, '_relocalize_client', None) is None:
+            self._relocalize_client = self.node.create_client(Trigger, self._RELOCALIZE_SERVICE)
+        if not self._relocalize_client.service_is_ready():
+            self._show_relocalize_result(
+                False, "relocalizer not running (needs localization mode with "
+                       "global_relocalization:=true)")
+            return
+        future = self._relocalize_client.call_async(Trigger.Request())
+        deadline = time.monotonic() + self._RELOCALIZE_TIMEOUT
+        self.map_relocalize_button.setEnabled(False)
+        self.map_relocalize_button.setText("Searching…")
+        timer = QTimer(self)
+
+        def poll():
+            if future.done() or time.monotonic() > deadline:
+                timer.stop()
+                timer.deleteLater()
+                self.map_relocalize_button.setEnabled(True)
+                self.map_relocalize_button.setText("Relocalize")
+                result = future.result() if future.done() else None
+                if result is None:
+                    future.cancel()
+                    self._show_relocalize_result(
+                        False, f"no reply in {self._RELOCALIZE_TIMEOUT:.0f} s")
+                else:
+                    self._show_relocalize_result(result.success, result.message)
+
+        timer.timeout.connect(poll)
+        timer.start(100)
+
+    def _show_relocalize_result(self, success, message):
+        # The decision comes first ("published ...", "already localized ...",
+        # "ambiguous ..."); the scores follow and go to the tooltip.
+        summary = message.removeprefix('on request: ').split(' score ')[0]
+        self.map_goal_label.setText(f"relocalize: {summary}" if success
+                                    else f"relocalize failed: {summary}")
+        self.map_goal_label.setStyleSheet("" if success else "color: #f85149;")
+        self.map_goal_label.setToolTip(message)
+
+    def _publish_map_initial_pose(self, x, y, yaw):
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.pose.pose.position.x = x
+        msg.pose.pose.position.y = y
+        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        # RViz's 2D Pose Estimate defaults: x, y 0.25 m^2, yaw 0.0685 rad^2.
+        msg.pose.covariance[0] = 0.25
+        msg.pose.covariance[7] = 0.25
+        msg.pose.covariance[35] = 0.06853891909122467
+        self.initial_pose_publisher.publish(msg)
+        self.map_pose_button.setChecked(False)  # one estimate per click, as in RViz
+        self.map_goal_label.setStyleSheet("")
+        self.map_goal_label.setText(
+            f"initial pose ({x:.2f}, {y:.2f}) m, {math.degrees(yaw):.0f}°")
+
     def _publish_map_goal(self, x, y, yaw):
         msg = PoseStamped()
         msg.header.frame_id = 'map'
@@ -7537,6 +7702,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         msg.pose.orientation.w = math.cos(yaw / 2.0)
         self.nav_goal_publisher.publish(msg)
         self.map_goal_button.setChecked(False)  # one goal per click, as in RViz
+        self.map_goal_label.setStyleSheet("")
         self.map_goal_label.setText(
             f"sent ({x:.2f}, {y:.2f}) m, {math.degrees(yaw):.0f}°")
 
@@ -7954,15 +8120,30 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         "ArmFolding", "ScanFloor", "ScanCeiling", "HomePosition",
     ]
     FSM_TERMINAL_STATES = ("Error", "Finished")
+    # fsm_node's FSM_STATE_ORDER, for "the states after the current one".
+    FSM_STATE_ORDER = ["Initialization", "CreateMap"] + FSM_RESTART_TARGETS
+    # fsm_node refuses a skip out of these (SKIP_REFUSED_SOURCE_STATES).
+    FSM_NO_SKIP_STATES = FSM_TERMINAL_STATES + ("Localize",)
 
     def _on_fsm_current_state(self, msg):
         state = msg.data
         if state != self._fsm_current_state:
-            # Any change ends a pending restart: it either moved the FSM or the
-            # FSM was (re)started from scratch.
+            # Any change ends a pending restart or skip: it either moved the FSM
+            # or the FSM was (re)started from scratch.
             self._fsm_restart_pending = False
+            self._fsm_skip_pending = False
+            self._fill_fsm_skip_targets(state)
         self._fsm_current_state = state
         self._update_fsm_restart_ui()
+
+    def _fill_fsm_skip_targets(self, state):
+        """Offer the skip targets after ``state``, the next state first."""
+        targets = self.FSM_RESTART_TARGETS
+        if state in self.FSM_STATE_ORDER:
+            here = self.FSM_STATE_ORDER.index(state)
+            targets = [t for t in targets if self.FSM_STATE_ORDER.index(t) > here]
+        self.fsm_skip_combo.clear()
+        self.fsm_skip_combo.addItems(targets)
 
     def _update_fsm_restart_ui(self):
         state = self._fsm_current_state
@@ -7973,6 +8154,9 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             f"font-weight: bold; color: {colour};" if colour else "font-weight: bold;")
         self.btn_fsm_restart.setEnabled(
             running and state in self.FSM_TERMINAL_STATES and not self._fsm_restart_pending)
+        self.btn_fsm_skip.setEnabled(
+            running and bool(state) and state not in self.FSM_NO_SKIP_STATES
+            and self.fsm_skip_combo.count() > 0 and not self._fsm_skip_pending)
         # Every change of state or of the node's lifecycle passes through here.
         self._update_fsm_telemetry_ui()
 
@@ -8072,6 +8256,37 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         self._fsm_restart_pending = True
         self._update_fsm_restart_ui()
         QTimer.singleShot(5000, self._clear_fsm_restart_pending)
+
+    def _skip_fsm_state(self):
+        """Ask the running fsm_node to leave its state and jump to the chosen one."""
+        source, target = self._fsm_current_state, self.fsm_skip_combo.currentText()
+        if (self.fsm_node_process is None or not source or not target
+                or source in self.FSM_NO_SKIP_STATES):
+            self._update_fsm_restart_ui()
+            return
+        reply = QMessageBox.question(
+            self, 'Skip FSM state',
+            f"Leave {source} now and go to {target}?\n\n"
+            "The states in between will not run. Nav2 goals are cancelled, "
+            "but an arm motion already in progress is NOT stopped.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        # The FSM may have moved on while the dialog was open.
+        if reply != QMessageBox.Yes or self._fsm_current_state != source:
+            return
+        self.fsm_skip_publisher.publish(String(data=json.dumps({"state": target})))
+        self._fsm_append_log(
+            f"<b style='color: #e3b341;'>\u21e5 Skip {source} \u2192 {target} requested</b>",
+            f"\u21e5 Skip {source} \u2192 {target} requested",
+        )
+        # Held until /fsm/current_state changes, as for a restart. A refused
+        # skip leaves the state as it was (reason in the FSM output).
+        self._fsm_skip_pending = True
+        self._update_fsm_restart_ui()
+        QTimer.singleShot(5000, self._clear_fsm_skip_pending)
+
+    def _clear_fsm_skip_pending(self):
+        self._fsm_skip_pending = False
+        self._update_fsm_restart_ui()
 
     def _clear_fsm_restart_pending(self):
         self._fsm_restart_pending = False
@@ -8243,6 +8458,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
 
         # Stop FSM must then wait for the FSM's teardown on PC2 (see _stop_fsm).
         self._fsm_split = self.fsm_pc2_check.isChecked()
+        self._fsm_sim = sim == 'true'   # its rtabmap save stays within this robot
         self.btn_fsm_start.setText("Stop FSM")
         self.btn_fsm_start.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
         self._fsm_set_input_enabled(True)
@@ -8316,6 +8532,9 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         ``rtabmap_odom``/``rtabmap_sync``/``rtabmap_viz`` and are intentionally not
         matched.
         """
+        if getattr(self, '_fsm_sim', False):
+            # Not Pokeye's rtabmap (multi-robot simulation): it would stop localizing.
+            return set(self._this_robot_pids('rtabmap_slam'))
         try:
             r = subprocess.run(['pgrep', '-f', 'rtabmap_slam'],
                                capture_output=True, text=True, timeout=2)

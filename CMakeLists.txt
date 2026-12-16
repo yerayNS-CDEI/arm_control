@@ -76,7 +76,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SendPosition.srv"
   "srv/ScriptCommand.srv"
   "srv/PredictMaterial.srv"
-  "srv/SendPokeyeTargets.srv"
   DEPENDENCIES builtin_interfaces geometry_msgs sensor_msgs shape_msgs std_msgs
 )
 

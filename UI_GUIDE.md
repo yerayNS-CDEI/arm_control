@@ -11,6 +11,7 @@ A complete guide to the PyQt5-based graphical user interface for controlling the
 - [Tab 3: Joint Control](#tab-3-joint-control)
 - [Tab 4: Full Control](#tab-4-full-control)
 - [Demo Tab: Omni Base Demo](#demo-tab-omni-base-demo)
+- [Multi-Robot Sim Tab: Oliwall + Pokeye](#multi-robot-sim-tab-oliwall--pokeye)
 - [Common Features](#common-features)
 - [Configuration Guide](#configuration-guide)
 - [Workflow Examples](#workflow-examples)
@@ -87,6 +88,7 @@ The UI is organized into **4 main tabs**, each designed for specific operational
 | **Joint Control** | Direct joint-level control | Fine-tuning joint positions, teaching |
 | **Full Control** | Unified mobile manipulation | Primary use case - arm + base together |
 | **Demo** | Omnidirectional base choreography | Expos and demos, robot stack already running |
+| **Multi-Robot Sim** | Adds Pokeye to Oliwall's simulation | Simulation computers with `~/pokeye_ws` built (hidden elsewhere) |
 
 ### Tab Mutual Exclusivity
 
@@ -733,6 +735,52 @@ the robot stands at, to show the omnidirectional base. Start the robot stack fir
 
 Start is refused while an FSM started from this UI is running (anything but
 Finished/Error), because both would drive the base.
+
+---
+
+## Multi-Robot Sim Tab: Oliwall + Pokeye
+
+Runs `ros2 launch multi_robot_sim two_robot_sim.launch.py`: Pokeye with its own
+Gazebo, ROS domain and Gazebo partition (as on its own Jetson), the relay between
+the two domains, and Pokeye as a ghost in Oliwall's Gazebo so Oliwall's sensors
+see it. Oliwall runs in **this UI's ROS domain**, so the other tabs (FSM, Viz,
+Base/Full Control, joystick) work on simulated Oliwall exactly as in a
+single-robot simulation. The tab only appears when `~/pokeye_ws` is built.
+
+- **Oliwall**:
+  - *Running already, with a map (FSM, Localization, Mapping)*: start Oliwall from
+    the other tabs as usual, before or after this tab. Pokeye is placed in
+    Oliwall's map. The FSM may restart Oliwall's simulation between states;
+    Pokeye's ghost follows into each new Gazebo.
+  - *Running already, bare (Base/Full robot)*: no map, so Pokeye appears in
+    Oliwall's Gazebo and costmap, not in a map.
+  - *Start it here: localization + Nav2* / *bare robot*: the tab starts Oliwall
+    too (as `two_robot_sim.launch.py localization:=true`). Refused if an Oliwall
+    simulation already runs; do not start another from the other tabs meanwhile.
+- **Pokeye localization**: Auto, Own (RTAB-Map in its own copy of Oliwall's map
+  plus Nav2, as the real robot) or Stand-in (placed at its true pose, no Nav2).
+- **RViz**: one RViz with both robots (its Pokeye Pose Estimate / Pokeye Goal
+  Pose tools act on Pokeye), each robot's own RViz, or none.
+- **Oliwall's map database**: copied for Pokeye's own localization (the FSM maps
+  into `rtabmap`). A map made meanwhile reaches Pokeye on the next Start.
+- **Pokeye ROS domain** (default 12): a Pokeye UI or FSM for this simulation runs
+  in it.
+- **Start / Stop Multi-Robot Sim**: the status line follows the start: Oliwall's
+  controllers up, Pokeye starting / up, Pokeye in Oliwall's Gazebo. Stop sends
+  the launch a Ctrl-C; anything still running 30 s later is stopped by the
+  launch's own guard (its log: `sim_cleanup.log` in the launch's log folder).
+  Closing the window leaves the simulation running, like the other launches.
+
+**Viz tab**: the **Pokeye** box (on by default) draws Pokeye in orange from its
+`/pokeye/robot_state`: current footprint, the next metres of its Nav2 plan and
+its name. That is the state Pokeye reports from its own localization, the same
+one Oliwall's costmap marks, so it also works with the real robots. Nothing is
+drawn while Pokeye is not localized or Oliwall works alone.
+
+**Two robots on one computer**: the UI's Gazebo stop, and with Sim Mode true
+the FSM's process sweeps and its rtabmap save, only touch processes with this
+UI's ROS domain and Gazebo partition, so stopping Oliwall's FSM or simulation
+never stops Pokeye's. On the real robot nothing changes.
 
 ---
 
