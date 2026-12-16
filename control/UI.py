@@ -24,6 +24,13 @@ from ament_index_python.packages import get_package_share_directory
 from UI_utils.qtermwidget_wrapper import QTermWidget
 from UI_utils import localization_monitor
 from UI_utils.map_view import MapView
+from UI_utils.multi_robot_sim_tab import MultiRobotSimTab, POKEYE_SETUP
+try:
+    # Process lookups limited to one robot (navi-wall, shared with the FSM):
+    # two simulated robots can share this computer (Multi-Robot Sim tab).
+    from navi_wall_launcher import procs as launcher_procs
+except ImportError:
+    launcher_procs = None
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from std_srvs.srv import Trigger
 from std_msgs.msg import Bool, Empty, Float32MultiArray, Float64MultiArray, String
@@ -1592,6 +1599,11 @@ class RobotControlUI(QMainWindow):
         tabs.addTab(self._create_map_tab(fsm_graph_group), "Viz")
         self._demo_tab_page = self._create_demo_tab()
         tabs.addTab(self._demo_tab_page, "Demo")
+        # Simulation computers only: needs Pokeye's workspace next to this one.
+        self.multi_robot_tab = None
+        if os.path.isfile(POKEYE_SETUP):
+            self.multi_robot_tab = MultiRobotSimTab(self)
+            tabs.addTab(self.multi_robot_tab, "Multi-Robot Sim")
 
         # Connect tab change signal to check joint states when Joint Control tab is activated
         tabs.currentChanged.connect(lambda index: self._on_tab_changed(index, tabs))
@@ -6588,6 +6600,8 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
                     pass
         self.fsm_launch_process = None
         self.fsm_node_process = None
+        if self.multi_robot_tab is not None:
+            self.multi_robot_tab.detach()
 
         # Close robot socket if connected
         if self.robot_socket:
@@ -6697,9 +6711,24 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         except:
             pass
 
+    def _this_robot_pids(self, pattern):
+        """``pgrep -f pattern``, limited to this UI's robot: the same ROS domain and
+        Gazebo partition as the UI, not the multi-robot link's processes. Pokeye's
+        simulation (Multi-Robot Sim tab) runs in another domain and partition."""
+        try:
+            r = subprocess.run(['pgrep', '-f', pattern], capture_output=True, text=True, timeout=2)
+            pids = [int(x) for x in r.stdout.split()]
+        except Exception:
+            return []
+        if launcher_procs is None:
+            return pids
+        scope = launcher_procs.robot_identity(os.environ)
+        return [pid for pid in pids
+                if pid != os.getpid() and launcher_procs.in_robot_scope(pid, scope)]
+
     def _kill_gazebo_processes(self):
-        """Kill newer Gazebo (Ignition/gz) processes."""
-        # List of Gazebo/Ignition process patterns to kill
+        """SIGKILL this robot's Gazebo (Ignition/gz) processes. Only Gazebo started
+        from this UI's environment: Pokeye's Gazebo (another partition) is left alone."""
         gz_patterns = [
             'gz sim',
             'ign gazebo',
@@ -6707,12 +6736,12 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             'gzserver',
             'gz-sim',
         ]
-        
         for pattern in gz_patterns:
-            try:
-                subprocess.run(['pkill', '-9', '-f', pattern], timeout=2, stderr=subprocess.DEVNULL)
-            except:
-                pass
+            for pid in self._this_robot_pids(pattern):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
     
     def populate_process_combo(self, ps_output):
         """Parse ps output and populate the process combobox"""
@@ -7373,6 +7402,14 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
             "Nav2's /local_costmap/published_footprint (arm-aware when the\n"
             "dynamic footprint publisher runs).")
         options.addWidget(self.map_footprint_check)
+        self.map_peer_check = QCheckBox("Pokeye")
+        self.map_peer_check.setChecked(True)
+        self.map_peer_check.setToolTip(
+            "Pokeye from its /pokeye/robot_state (its own localization, relayed into\n"
+            "this domain): current footprint, the next metres of its Nav2 plan and\n"
+            "its name, in orange. Real robots and the multi-robot simulation alike;\n"
+            "nothing while Oliwall works alone.")
+        options.addWidget(self.map_peer_check)
         self.map_plan_footprints_check = QCheckBox("Plan footprints")
         self.map_plan_footprints_check.setChecked(False)
         self.map_plan_footprints_check.setToolTip(
@@ -7434,6 +7471,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         self.map_walls_check.toggled.connect(self.map_view.set_walls_visible)
         self.map_costmap_check.toggled.connect(self.map_view.set_costmap_visible)
         self.map_footprint_check.toggled.connect(self.map_view.set_footprint_visible)
+        self.map_peer_check.toggled.connect(self.map_view.set_peer_visible)
         self.map_plan_footprints_check.toggled.connect(self.map_view.set_plan_footprints_visible)
         self.map_frames_check.toggled.connect(self.map_view.set_frames_visible)
         self.map_goal_button.toggled.connect(
@@ -8320,6 +8358,7 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
 
         # Stop FSM must then wait for the FSM's teardown on PC2 (see _stop_fsm).
         self._fsm_split = self.fsm_pc2_check.isChecked()
+        self._fsm_sim = sim == 'true'   # its rtabmap save stays within this robot
         self.btn_fsm_start.setText("Stop FSM")
         self.btn_fsm_start.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;")
         self._fsm_set_input_enabled(True)
@@ -8393,6 +8432,9 @@ result is a zip file containing all b-scans, along with a CSV.""".strip(),
         ``rtabmap_odom``/``rtabmap_sync``/``rtabmap_viz`` and are intentionally not
         matched.
         """
+        if getattr(self, '_fsm_sim', False):
+            # Not Pokeye's rtabmap (multi-robot simulation): it would stop localizing.
+            return set(self._this_robot_pids('rtabmap_slam'))
         try:
             r = subprocess.run(['pgrep', '-f', 'rtabmap_slam'],
                                capture_output=True, text=True, timeout=2)
